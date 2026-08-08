@@ -1,0 +1,867 @@
+<?php
+session_start();
+ob_start();
+require_once 'connection.php';
+require_once 'admin/notification_functions.php';
+require_once 'admin/notification_functions_enhanced.php';
+
+// Check if user is logged in
+if (!isset($_SESSION['user_id'])) {
+    $_SESSION['redirect_after_login'] = 'my_bookings.php';
+    header("Location: login.php");
+    exit;
+}
+
+$user_id = $_SESSION['user_id'];
+$user_name = $_SESSION['user_name'] ?? 'Customer';
+$page_title = "My Bookings - Enku Design";
+
+// Initialize variables
+$success_message = '';
+$error_message = '';
+
+// Function to get unread notification count
+function getUserUnreadNotificationCount($conn, $user_id) {
+    $query = "SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND is_read = 0";
+    $stmt = $conn->prepare($query);
+    $stmt->bind_param("i", $user_id);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $row = $result->fetch_assoc();
+    $stmt->close();
+    return $row['count'] ?? 0;
+}
+
+// Handle POST requests
+function handlePostRequests($conn, $user_id, $user_name) {
+    if (isset($_POST['mark_notification_read']) && isset($_POST['notification_id'])) {
+        $notification_id = intval($_POST['notification_id']);
+        $update_query = $conn->prepare("UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?");
+        $update_query->bind_param("ii", $notification_id, $user_id);
+        $update_query->execute();
+        $update_query->close();
+        
+        $_SESSION['success_message'] = "Notification marked as read";
+    }
+    
+    if (isset($_POST['mark_all_notifications_read'])) {
+        $update_query = $conn->prepare("UPDATE notifications SET is_read = 1 WHERE user_id = ?");
+        $update_query->bind_param("i", $user_id);
+        $update_query->execute();
+        $update_query->close();
+        
+        $_SESSION['success_message'] = "All notifications marked as read";
+    }
+}
+
+// Handle notification actions
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    handlePostRequests($conn, $user_id, $user_name);
+}
+
+// Get user's bookings
+$bookings = getUserBookings($conn, $user_id);
+$notifications = getUserNotifications($conn, $user_id, false, 10);
+$unread_count = getUserUnreadNotificationCount($conn, $user_id);
+$stats = getBookingStatistics($conn, $user_id);
+
+// Handle return request
+if (isset($_POST['submit_return_request'])) {
+    $booking_id = intval($_POST['booking_id']);
+    $return_date = $_POST['return_date'] ?? date('Y-m-d');
+    $return_method = $_POST['return_method'] ?? 'shop';
+    $notes = $_POST['notes'] ?? '';
+    
+    $update_query = $conn->prepare("UPDATE bookings SET 
+        return_requested_at = NOW(),
+        requested_return_date = ?,
+        return_method = ?,
+        status = 'return_requested',
+        notes = CONCAT(COALESCE(notes, ''), ?),
+        updated_at = NOW()
+        WHERE id = ? AND user_id = ?");
+    
+    $note_text = "\n\n[Return requested on " . date('Y-m-d H:i:s') . "]\n" .
+                 "Requested return date: " . $return_date . "\n" .
+                 "Return method: " . $return_method . "\n" .
+                 "Customer notes: " . $notes;
+    
+    $update_query->bind_param("sssii", $return_date, $return_method, $note_text, $booking_id, $user_id);
+    
+    if ($update_query->execute() && $update_query->affected_rows > 0) {
+        // Notify admin
+        $admin_query = $conn->query("SELECT id FROM users WHERE role = 'admin'");
+        while ($admin = $admin_query->fetch_assoc()) {
+            addNotification($conn, $admin['id'], $booking_id, 
+                'Return Request Received',
+                'Customer has requested return for booking #' . $booking['booking_number'],
+                'info', 'return_requested');
+        }
+        
+        // Notify user
+        addNotification($conn, $user_id, $booking_id,
+            'Return Request Submitted',
+            'Your return request has been received and is pending approval.',
+            'success', 'return_requested');
+            
+        $_SESSION['success_message'] = "Return request submitted! We'll notify you when it's approved.";
+    } else {
+        $_SESSION['error_message'] = "Error submitting return request.";
+    }
+    $update_query->close();
+    
+    header("Location: my_bookings.php");
+    exit;
+}
+
+// Handle receipt confirmation (for delivery)
+if (isset($_POST['confirm_receipt'])) {
+    $booking_id = intval($_POST['booking_id']);
+    $receipt_condition = $_POST['receipt_condition'] ?? 'good';
+    $notes = $_POST['receipt_notes'] ?? '';
+    
+    $update_query = $conn->prepare("UPDATE bookings SET 
+        user_received_at = NOW(),
+        return_condition = ?,
+        notes = CONCAT(COALESCE(notes, ''), ?),
+        updated_at = NOW()
+        WHERE id = ? AND user_id = ? AND delivery_type = 'delivery'");
+    
+    $note_text = "\n\n[Receipt confirmed on " . date('Y-m-d H:i:s') . "]\nCondition: " . $receipt_condition . "\nNotes: " . $notes;
+    $update_query->bind_param("ssii", $receipt_condition, $note_text, $booking_id, $user_id);
+    
+    if ($update_query->execute() && $update_query->affected_rows > 0) {
+        // Notify admin
+        $admin_query = $conn->query("SELECT id FROM users WHERE role = 'admin'");
+        while ($admin = $admin_query->fetch_assoc()) {
+            $booking_info = getBookingDetails($conn, $booking_id);
+            addNotification($conn, $admin['id'], $booking_id, 
+                'Delivery Confirmed',
+                'Customer has confirmed receipt of delivery for booking #' . $booking_info['booking_number'],
+                'success', 'delivery_confirmed');
+        }
+        
+        // Notify user
+        addNotification($conn, $user_id, $booking_id,
+            'Delivery Confirmed',
+            'Thank you for confirming receipt of your items. Your rental period is now active.',
+            'success', 'delivery_confirmed_user');
+            
+        $_SESSION['success_message'] = "Receipt confirmed! Your rental is now active.";
+    } else {
+        $_SESSION['error_message'] = "Error confirming receipt.";
+    }
+    $update_query->close();
+    
+    header("Location: my_bookings.php");
+    exit;
+}
+
+// Handle pickup confirmation
+if (isset($_POST['confirm_pickup'])) {
+    $booking_id = intval($_POST['booking_id']);
+    
+    $update_query = $conn->prepare("UPDATE bookings SET 
+        collection_confirmed_at = NOW(),
+        collected_by = ?,
+        updated_at = NOW()
+        WHERE id = ? AND user_id = ? AND delivery_type = 'pickup'");
+    
+    $update_query->bind_param("sii", $user_name, $booking_id, $user_id);
+    
+    if ($update_query->execute() && $update_query->affected_rows > 0) {
+        // Notify admin
+        $admin_query = $conn->query("SELECT id FROM users WHERE role = 'admin'");
+        while ($admin = $admin_query->fetch_assoc()) {
+            $booking_info = getBookingDetails($conn, $booking_id);
+            addNotification($conn, $admin['id'], $booking_id, 
+                'Pickup Confirmed',
+                'Customer has confirmed pickup for booking #' . $booking_info['booking_number'],
+                'success', 'pickup_confirmed');
+        }
+        
+        $_SESSION['success_message'] = "Pickup confirmed! Your rental is now active.";
+    } else {
+        $_SESSION['error_message'] = "Error confirming pickup.";
+    }
+    $update_query->close();
+    
+    header("Location: my_bookings.php");
+    exit;
+}
+
+// Helper functions
+function getUserBookings($conn, $user_id) {
+    $status_filter = $_GET['status'] ?? 'all';
+    $search = $_GET['search'] ?? '';
+    
+    $where_conditions = ["b.user_id = ?"];
+    $params = [$user_id];
+    $types = "i";
+    
+    if ($status_filter !== 'all') {
+        $where_conditions[] = "b.status = ?";
+        $params[] = $status_filter;
+        $types .= "s";
+    }
+    
+    if (!empty($search)) {
+        $where_conditions[] = "(b.booking_number LIKE ? OR p.name LIKE ?)";
+        $search_param = "%$search%";
+        $params[] = $search_param;
+        $params[] = $search_param;
+        $types .= "ss";
+    }
+    
+    $where_clause = implode(" AND ", $where_conditions);
+    
+    $query = "
+        SELECT 
+            b.*,
+            GROUP_CONCAT(DISTINCT p.name SEPARATOR ', ') as product_names,
+            GROUP_CONCAT(DISTINCT pi.filename ORDER BY pi.is_main DESC LIMIT 1) as product_image,
+            COUNT(DISTINCT bi.id) as item_count,
+            DATEDIFF(b.estimated_return_date, CURDATE()) as days_remaining,
+            CASE 
+                WHEN b.status = 'active' AND DATEDIFF(b.estimated_return_date, CURDATE()) <= 1 THEN 'ending_soon'
+                WHEN b.status = 'active' AND DATEDIFF(b.estimated_return_date, CURDATE()) <= 0 THEN 'overdue'
+                ELSE b.status
+            END as display_status
+        FROM bookings b
+        LEFT JOIN booking_items bi ON b.id = bi.booking_id
+        LEFT JOIN products p ON bi.product_id = p.id
+        LEFT JOIN product_images pi ON p.id = pi.product_id
+        WHERE $where_clause
+        GROUP BY b.id
+        ORDER BY 
+            CASE 
+                WHEN b.status = 'active' AND DATEDIFF(b.estimated_return_date, CURDATE()) <= 0 THEN 1
+                WHEN b.status = 'active' AND DATEDIFF(b.estimated_return_date, CURDATE()) <= 1 THEN 2
+                WHEN b.status = 'active' THEN 3
+                WHEN b.status = 'ready' THEN 4
+                WHEN b.status = 'confirmed' THEN 5
+                WHEN b.status = 'pending' THEN 6
+                WHEN b.status = 'returned' THEN 7
+                WHEN b.status = 'completed' THEN 8
+                WHEN b.status = 'cancelled' THEN 9
+                ELSE 10
+            END,
+            b.created_at DESC
+    ";
+    
+    $stmt = $conn->prepare($query);
+    $stmt->bind_param($types, ...$params);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $bookings = $result->fetch_all(MYSQLI_ASSOC);
+    $stmt->close();
+    
+    return $bookings;
+}
+
+function getBookingStatistics($conn, $user_id) {
+    $query = "
+        SELECT 
+            COUNT(*) as total,
+            SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
+            SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) as confirmed,
+            SUM(CASE WHEN status = 'ready' THEN 1 ELSE 0 END) as ready,
+            SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active,
+            SUM(CASE WHEN status = 'ending_soon' THEN 1 ELSE 0 END) as ending_soon,
+            SUM(CASE WHEN status = 'overdue' THEN 1 ELSE 0 END) as overdue,
+            SUM(CASE WHEN status = 'returned' THEN 1 ELSE 0 END) as returned,
+            SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
+            SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled,
+            SUM(total_amount) as total_spent
+        FROM bookings 
+        WHERE user_id = ?
+    ";
+    
+    $stmt = $conn->prepare($query);
+    $stmt->bind_param("i", $user_id);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $stats = $result->fetch_assoc();
+    $stmt->close();
+    
+    return $stats;
+}
+
+function getBookingDetails($conn, $booking_id) {
+    $query = "SELECT booking_number FROM bookings WHERE id = ?";
+    $stmt = $conn->prepare($query);
+    $stmt->bind_param("i", $booking_id);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $booking = $result->fetch_assoc();
+    $stmt->close();
+    
+    return $booking;
+}
+
+function getBookingRentalPeriod($conn, $booking_id) {
+    $query = "SELECT start_date, end_date FROM bookings WHERE id = ?";
+    $stmt = $conn->prepare($query);
+    $stmt->bind_param("i", $booking_id);
+    $stmt->execute();
+    $result = $stmt->get_result();
+    $booking = $result->fetch_assoc();
+    $stmt->close();
+    
+    return [
+        'start_date' => $booking['start_date'] ?? null,
+        'end_date' => $booking['end_date'] ?? null,
+        'days_remaining' => $booking['end_date'] ? ceil((strtotime($booking['end_date']) - time()) / (60 * 60 * 24)) : 0
+    ];
+}
+?>
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><?php echo $page_title; ?></title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="css/my_booking.css">
+</head>
+<body>
+    <?php include 'nav.php'; ?>
+    
+    <!-- Page Header -->
+    <div class="page-header">
+        <div class="container">
+            <div class="row align-items-center">
+                <div class="col-md-8">
+                    <h1 class="display-5 fw-bold mb-2 text-primary">My Rental Bookings</h1>
+                    <p class="lead text-muted mb-0">Track your rentals and manage returns</p>
+                </div>
+                <div class="col-md-4 text-md-end">
+                    <div class="d-flex justify-content-end gap-2">
+                        <a href="#notifications" class="btn btn-outline-primary position-relative">
+                            <i class="fas fa-bell me-1"></i> Notifications
+                            <?php if ($unread_count > 0): ?>
+                                <span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger">
+                                    <?php echo $unread_count; ?>
+                                </span>
+                            <?php endif; ?>
+                        </a>
+                        <a href="products.php" class="btn btn-primary">
+                            <i class="fas fa-plus me-1"></i> New Rental
+                        </a>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="container pb-5">
+        <!-- Messages -->
+        <?php if (isset($_SESSION['success_message'])): ?>
+            <div class="alert alert-success alert-dismissible fade show mb-4">
+                <div class="d-flex align-items-center">
+                    <i class="fas fa-check-circle fa-lg me-3"></i>
+                    <div class="flex-grow-1"><?php echo $_SESSION['success_message']; ?></div>
+                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                </div>
+            </div>
+            <?php unset($_SESSION['success_message']); ?>
+        <?php endif; ?>
+        
+        <?php if (isset($_SESSION['error_message'])): ?>
+            <div class="alert alert-danger alert-dismissible fade show mb-4">
+                <div class="d-flex align-items-center">
+                    <i class="fas fa-exclamation-triangle fa-lg me-3"></i>
+                    <div class="flex-grow-1"><?php echo $_SESSION['error_message']; ?></div>
+                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                </div>
+            </div>
+            <?php unset($_SESSION['error_message']); ?>
+        <?php endif; ?>
+
+        <!-- Statistics -->
+        <div class="row mb-4">
+            <div class="col-6 col-md-3 mb-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background: linear-gradient(135deg, rgba(74, 107, 255, 0.15) 0%, rgba(74, 107, 255, 0.3) 100%); color: var(--primary);">
+                        <i class="fas fa-calendar-alt"></i>
+                    </div>
+                    <h3 class="mb-1 display-6"><?php echo $stats['total']; ?></h3>
+                    <p class="text-muted mb-0 fw-medium">Total Bookings</p>
+                </div>
+            </div>
+            <div class="col-6 col-md-3 mb-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background: linear-gradient(135deg, rgba(40, 167, 69, 0.15) 0%, rgba(40, 167, 69, 0.3) 100%); color: var(--success);">
+                        <i class="fas fa-play-circle"></i>
+                    </div>
+                    <h3 class="mb-1 display-6"><?php echo $stats['active']; ?></h3>
+                    <p class="text-muted mb-0 fw-medium">Active Rentals</p>
+                </div>
+            </div>
+            <div class="col-6 col-md-3 mb-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background: linear-gradient(135deg, rgba(255, 193, 7, 0.15) 0%, rgba(255, 193, 7, 0.3) 100%); color: var(--warning);">
+                        <i class="fas fa-clock"></i>
+                    </div>
+                    <h3 class="mb-1 display-6"><?php echo $stats['overdue']; ?></h3>
+                    <p class="text-muted mb-0 fw-medium">Overdue</p>
+                </div>
+            </div>
+            <div class="col-6 col-md-3 mb-3">
+                <div class="stat-card">
+                    <div class="stat-icon" style="background: linear-gradient(135deg, rgba(23, 162, 184, 0.15) 0%, rgba(23, 162, 184, 0.3) 100%); color: var(--info);">
+                        <i class="fas fa-money-bill-wave"></i>
+                    </div>
+                    <h3 class="mb-1 display-6">ETB <?php echo number_format($stats['total_spent'], 0); ?></h3>
+                    <p class="text-muted mb-0 fw-medium">Total Spent</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Filters -->
+        <div class="card mb-4 border-0 shadow-sm">
+            <div class="card-body p-4">
+                <div class="row align-items-center">
+                    <div class="col-md-6 mb-3 mb-md-0">
+                        <div class="d-flex flex-wrap gap-2">
+                            <a href="?status=all" class="filter-badge <?php echo ($_GET['status'] ?? 'all') === 'all' ? 'active' : ''; ?>">All</a>
+                            <a href="?status=active" class="filter-badge <?php echo ($_GET['status'] ?? '') === 'active' ? 'active' : ''; ?>">Active</a>
+                            <a href="?status=ready" class="filter-badge <?php echo ($_GET['status'] ?? '') === 'ready' ? 'active' : ''; ?>">Ready</a>
+                            <a href="?status=pending" class="filter-badge <?php echo ($_GET['status'] ?? '') === 'pending' ? 'active' : ''; ?>">Pending</a>
+                            <a href="?status=completed" class="filter-badge <?php echo ($_GET['status'] ?? '') === 'completed' ? 'active' : ''; ?>">Completed</a>
+                        </div>
+                    </div>
+                    <div class="col-md-6">
+                        <form method="GET" class="d-flex">
+                            <input type="hidden" name="status" value="<?php echo htmlspecialchars($_GET['status'] ?? 'all'); ?>">
+                            <div class="input-group">
+                                <input type="text" class="form-control border-end-0" name="search" placeholder="Search bookings..." value="<?php echo htmlspecialchars($_GET['search'] ?? ''); ?>">
+                                <button class="btn btn-primary" type="submit">
+                                    <i class="fas fa-search"></i>
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Bookings Grid -->
+        <?php if (!empty($bookings)): ?>
+            <div class="bookings-grid">
+                <?php foreach ($bookings as $booking): 
+                    $display_status = $booking['display_status'] ?? $booking['status'];
+                    $rental_period = getBookingRentalPeriod($conn, $booking['id']);
+                    $is_urgent = $display_status === 'overdue' || ($display_status === 'active' && $rental_period['days_remaining'] <= 1);
+                ?>
+                <div class="booking-grid-card <?php echo $is_urgent ? 'urgent' : ''; ?>">
+                    <!-- Image -->
+                    <div class="booking-image-container">
+                        <?php if (!empty($booking['product_image'])): ?>
+                            <img src="uploads/<?php echo htmlspecialchars($booking['product_image']); ?>" 
+                                 alt="Product" class="img-fluid">
+                        <?php else: ?>
+                            <div class="bg-light d-flex align-items-center justify-content-center h-100">
+                                <i class="fas fa-image fa-4x text-muted opacity-50"></i>
+                            </div>
+                        <?php endif; ?>
+                        <div class="position-absolute top-0 end-0 m-3">
+                            <span class="status-badge status-<?php echo $display_status; ?>">
+                                <span class="status-indicator <?php echo $display_status; ?>"></span>
+                                <?php echo ucfirst(str_replace('_', ' ', $display_status)); ?>
+                            </span>
+                        </div>
+                    </div>
+                    
+                    <!-- Content -->
+                    <div class="p-4 d-flex flex-column flex-grow-1">
+                        <div class="d-flex justify-content-between align-items-start mb-3">
+                            <div>
+                                <h5 class="mb-2 fw-bold text-dark">#<?php echo htmlspecialchars($booking['booking_number']); ?></h5>
+                                <small class="text-muted"><?php echo date('M d, Y', strtotime($booking['created_at'])); ?></small>
+                            </div>
+                            <div class="text-end">
+                                <div class="fw-bold fs-5 text-success">ETB <?php echo number_format($booking['total_amount'], 2); ?></div>
+                                <small class="text-muted">Deposit: ETB <?php echo number_format($booking['deposit_amount'], 2); ?></small>
+                            </div>
+                        </div>
+                        
+                        <h6 class="text-primary mb-3 fw-semibold">
+                            <i class="fas fa-box-open me-2"></i>
+                            <?php echo htmlspecialchars($booking['product_names'] ?? 'Products'); ?>
+                        </h6>
+                        
+                        <!-- Rental Timeline -->
+                        <div class="rental-timeline mb-4">
+                            <?php 
+                            $steps = [
+                                ['status' => 'pending', 'label' => 'Booking Placed', 'icon' => 'fa-shopping-cart'],
+                                ['status' => 'confirmed', 'label' => 'Confirmed', 'icon' => 'fa-check-circle'],
+                                ['status' => 'ready', 'label' => 'Ready', 'icon' => 'fa-box'],
+                                ['status' => 'active', 'label' => 'Active', 'icon' => 'fa-play-circle'],
+                                ['status' => 'returned', 'label' => 'Returned', 'icon' => 'fa-undo'],
+                                ['status' => 'completed', 'label' => 'Completed', 'icon' => 'fa-check-double']
+                            ];
+                            
+                            foreach ($steps as $step):
+                                $step_class = '';
+                                if ($step['status'] === $booking['status']) {
+                                    $step_class = 'current';
+                                } elseif (array_search($step['status'], array_column($steps, 'status')) < 
+                                          array_search($booking['status'], array_column($steps, 'status'))) {
+                                    $step_class = 'completed';
+                                } else {
+                                    $step_class = 'future';
+                                }
+                            ?>
+                            <div class="timeline-step <?php echo $step_class; ?>">
+                                <div class="d-flex align-items-center">
+                                    <i class="fas <?php echo $step['icon']; ?> me-2 
+                                        <?php echo $step_class === 'current' ? 'text-primary' : 
+                                               ($step_class === 'completed' ? 'text-success' : 'text-muted'); ?>"></i>
+                                    <small class="fw-medium"><?php echo $step['label']; ?></small>
+                                </div>
+                            </div>
+                            <?php endforeach; ?>
+                        </div>
+                        
+                        <!-- Rental Details -->
+                        <div class="mb-4">
+                            <p class="mb-2">
+                                <i class="fas fa-<?php echo $booking['delivery_type'] == 'pickup' ? 'store' : 'truck'; ?> me-2 text-muted"></i>
+                                <strong>Delivery:</strong> <?php echo ucfirst($booking['delivery_type']); ?>
+                            </p>
+                            
+                            <?php if ($booking['estimated_return_date']): ?>
+                            <p class="mb-2">
+                                <i class="fas fa-calendar-alt me-2 text-muted"></i>
+                                <strong>Return Date:</strong> <?php echo date('M d, Y', strtotime($booking['estimated_return_date'])); ?>
+                            </p>
+                            <?php endif; ?>
+                            
+                            <?php if ($rental_period['start_date']): ?>
+                            <p class="mb-2">
+                                <i class="fas fa-calendar-day me-2 text-muted"></i>
+                                <strong>Rental Period:</strong> 
+                                <?php echo date('M d', strtotime($rental_period['start_date'])); ?> - 
+                                <?php echo date('M d, Y', strtotime($rental_period['end_date'])); ?>
+                            </p>
+                            <?php endif; ?>
+                            
+                            <?php if ($booking['days_remaining'] !== null): ?>
+                            <p class="mb-0">
+                                <i class="fas fa-clock me-2 text-muted"></i>
+                                <strong>Time Left:</strong>
+                                <span class="fw-bold <?php echo $booking['days_remaining'] <= 0 ? 'text-danger' : 
+                                                       ($booking['days_remaining'] <= 1 ? 'text-warning' : 'text-success'); ?>">
+                                    <?php echo $booking['days_remaining'] <= 0 ? 'Overdue by ' . abs($booking['days_remaining']) . ' day(s)' : 
+                                           ($booking['days_remaining'] == 1 ? '1 day remaining' : $booking['days_remaining'] . ' days remaining'); ?>
+                                </span>
+                            </p>
+                            <?php endif; ?>
+                        </div>
+                        
+                        <!-- Action Cards -->
+                        <div class="action-cards mt-auto">
+                            <?php if ($booking['status'] === 'ready' && $booking['delivery_type'] === 'delivery' && !$booking['user_received_at']): ?>
+                            <div class="action-card p-3 mb-3 bg-light">
+                                <h6 class="text-primary"><i class="fas fa-truck me-2"></i> Delivery Received?</h6>
+                                <p class="mb-3">Confirm that you have received your delivery to activate rental period.</p>
+                                <button class="btn btn-success w-100" data-bs-toggle="modal" 
+                                        data-bs-target="#receiptModal<?php echo $booking['id']; ?>">
+                                    <i class="fas fa-check-circle me-1"></i> Confirm Receipt
+                                </button>
+                            </div>
+                            <?php endif; ?>
+                            
+                            <?php if ($booking['status'] === 'ready' && $booking['delivery_type'] === 'pickup' && !$booking['collection_confirmed_at']): ?>
+                            <div class="action-card p-3 mb-3 bg-light">
+                                <h6 class="text-primary"><i class="fas fa-store me-2"></i> Pickup Completed?</h6>
+                                <p class="mb-3">Confirm that you have picked up your items to activate rental period.</p>
+                                <button class="btn btn-success w-100" data-bs-toggle="modal" 
+                                        data-bs-target="#pickupModal<?php echo $booking['id']; ?>">
+                                    <i class="fas fa-check-circle me-1"></i> Confirm Pickup
+                                </button>
+                            </div>
+                            <?php endif; ?>
+                            
+                            <?php if ($booking['status'] === 'active'): ?>
+                            <div class="action-card p-3 mb-3 <?php echo $rental_period['days_remaining'] <= 2 ? 'urgent-action' : ''; ?>">
+                                <h6 class="<?php echo $rental_period['days_remaining'] <= 2 ? 'text-danger' : 'text-primary'; ?>">
+                                    <i class="fas fa-undo me-2"></i> Return Items
+                                </h6>
+                                <p class="mb-3">Schedule your return before <?php echo date('M d, Y', strtotime($booking['estimated_return_date'])); ?></p>
+                                <button class="btn btn-warning w-100" data-bs-toggle="modal" 
+                                        data-bs-target="#returnModal<?php echo $booking['id']; ?>">
+                                    <i class="fas fa-undo me-1"></i> Request Return
+                                </button>
+                            </div>
+                            <?php endif; ?>
+                            
+                            <?php if (in_array($booking['status'], ['cancelled', 'completed'])): ?>
+                            <div class="action-card p-3 mb-3 bg-light">
+                                <h6 class="text-secondary"><i class="fas fa-history me-2"></i> Booking History</h6>
+                                <p class="mb-3">This booking is <?php echo $booking['status']; ?>.</p>
+                                <a href="view_booking_details.php?id=<?php echo $booking['id']; ?>" 
+                                   class="btn btn-outline-secondary w-100">
+                                    <i class="fas fa-eye me-1"></i> View Details
+                                </a>
+                            </div>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Receipt Confirmation Modal -->
+                <?php if ($booking['status'] === 'ready' && $booking['delivery_type'] === 'delivery' && !$booking['user_received_at']): ?>
+                <div class="modal fade" id="receiptModal<?php echo $booking['id']; ?>" tabindex="-1">
+                    <div class="modal-dialog">
+                        <div class="modal-content">
+                            <form method="POST">
+                                <input type="hidden" name="booking_id" value="<?php echo $booking['id']; ?>">
+                                <div class="modal-header">
+                                    <h5 class="modal-title">Confirm Delivery Receipt</h5>
+                                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                                </div>
+                                <div class="modal-body">
+                                    <div class="mb-3">
+                                        <label class="form-label">Item Condition Upon Receipt</label>
+                                        <select name="receipt_condition" class="form-select" required>
+                                            <option value="excellent">Excellent - Perfect condition</option>
+                                            <option value="good" selected>Good - Minor issues</option>
+                                            <option value="fair">Fair - Noticeable wear</option>
+                                            <option value="poor">Poor - Significant issues</option>
+                                        </select>
+                                    </div>
+                                    <div class="mb-3">
+                                        <label class="form-label">Notes (Optional)</label>
+                                        <textarea name="receipt_notes" class="form-control" rows="3" 
+                                                  placeholder="Any issues or comments about the delivery..."></textarea>
+                                    </div>
+                                    <div class="alert alert-info">
+                                        <i class="fas fa-info-circle"></i> 
+                                        Confirming receipt will activate your rental period starting today.
+                                    </div>
+                                </div>
+                                <div class="modal-footer">
+                                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                                    <button type="submit" name="confirm_receipt" class="btn btn-success">
+                                        <i class="fas fa-check-circle me-1"></i> Confirm Receipt
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+                <?php endif; ?>
+                
+                <!-- Pickup Confirmation Modal -->
+                <?php if ($booking['status'] === 'ready' && $booking['delivery_type'] === 'pickup' && !$booking['collection_confirmed_at']): ?>
+                <div class="modal fade" id="pickupModal<?php echo $booking['id']; ?>" tabindex="-1">
+                    <div class="modal-dialog">
+                        <div class="modal-content">
+                            <form method="POST">
+                                <input type="hidden" name="booking_id" value="<?php echo $booking['id']; ?>">
+                                <div class="modal-header">
+                                    <h5 class="modal-title">Confirm Pickup</h5>
+                                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                                </div>
+                                <div class="modal-body">
+                                    <div class="alert alert-success">
+                                        <i class="fas fa-check-circle"></i> 
+                                        Please confirm that you have picked up your rental items from Enku Design Shop.
+                                    </div>
+                                    <p>By confirming pickup, your rental period will start immediately.</p>
+                                </div>
+                                <div class="modal-footer">
+                                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                                    <button type="submit" name="confirm_pickup" class="btn btn-success">
+                                        <i class="fas fa-check-circle me-1"></i> Confirm Pickup
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+                <?php endif; ?>
+                
+                <!-- Return Request Modal -->
+                <?php if ($booking['status'] === 'active'): ?>
+                <div class="modal fade" id="returnModal<?php echo $booking['id']; ?>" tabindex="-1">
+                    <div class="modal-dialog">
+                        <div class="modal-content">
+                            <form method="POST">
+                                <input type="hidden" name="booking_id" value="<?php echo $booking['id']; ?>">
+                                <div class="modal-header">
+                                    <h5 class="modal-title">Request Return</h5>
+                                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                                </div>
+                                <div class="modal-body">
+                                    <div class="mb-3">
+                                        <label class="form-label">Return Date</label>
+                                        <input type="date" name="return_date" class="form-control" 
+                                               min="<?php echo date('Y-m-d'); ?>" 
+                                               max="<?php echo $booking['estimated_return_date']; ?>"
+                                               value="<?php echo $booking['estimated_return_date']; ?>" required>
+                                    </div>
+                                    <div class="mb-3">
+                                        <label class="form-label">Return Method</label>
+                                        <select name="return_method" class="form-select" required>
+                                            <option value="shop">Return to Enku Design Shop</option>
+                                            <option value="enku_delivery">Enku Delivery Pickup (ETB 300 fee)</option>
+                                        </select>
+                                    </div>
+                                    <div class="mb-3">
+                                        <label class="form-label">Notes (Optional)</label>
+                                        <textarea name="notes" class="form-control" rows="3" 
+                                                  placeholder="Any special instructions for return..."></textarea>
+                                    </div>
+                                    <div class="alert alert-info">
+                                        <i class="fas fa-info-circle"></i> 
+                                        Your return request will be sent to Enku Design for confirmation.
+                                        You will be notified once it's approved.
+                                    </div>
+                                </div>
+                                <div class="modal-footer">
+                                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                                    <button type="submit" name="submit_return_request" class="btn btn-warning">
+                                        <i class="fas fa-paper-plane me-1"></i> Submit Return Request
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+                <?php endif; ?>
+                
+                <?php endforeach; ?>
+            </div>
+        <?php else: ?>
+            <div class="empty-state">
+                <i class="fas fa-calendar-times fa-4x text-muted mb-4 opacity-50"></i>
+                <h4 class="fw-bold mb-3">No Bookings Found</h4>
+                <p class="text-muted mb-4">
+                    <?php if (($_GET['status'] ?? 'all') !== 'all'): ?>
+                        You don't have any <?php echo $_GET['status']; ?> bookings.
+                    <?php else: ?>
+                        You haven't made any bookings yet. Start exploring our collection!
+                    <?php endif; ?>
+                </p>
+                <a href="products.php" class="btn btn-primary px-4 py-2">
+                    <i class="fas fa-tshirt me-2"></i> Browse Products
+                </a>
+            </div>
+        <?php endif; ?>
+        
+        <!-- Notifications Section -->
+        <div class="notifications-section mt-5" id="notifications">
+            <div class="d-flex justify-content-between align-items-center mb-4">
+                <h3 class="section-title mb-0">
+                    <i class="fas fa-bell me-2 text-primary"></i>
+                    Recent Notifications
+                </h3>
+                <?php if ($unread_count > 0): ?>
+                    <form method="POST">
+                        <button type="submit" name="mark_all_notifications_read" class="btn btn-outline-success mark-all-read-btn">
+                            <i class="fas fa-check-double me-1"></i> Mark All Read
+                        </button>
+                    </form>
+                <?php endif; ?>
+            </div>
+            
+            <?php if (!empty($notifications)): ?>
+                <div class="notification-list">
+                    <?php foreach ($notifications as $notification): 
+                        $icon_class = 'info';
+                        if (strpos($notification['type'] ?? '', 'success') !== false) $icon_class = 'success';
+                        elseif (strpos($notification['type'] ?? '', 'warning') !== false) $icon_class = 'warning';
+                        elseif (strpos($notification['type'] ?? '', 'danger') !== false) $icon_class = 'danger';
+                        elseif (strpos($notification['type'] ?? '', 'primary') !== false) $icon_class = 'primary';
+                    ?>
+                    <div class="notification-item <?php echo !$notification['is_read'] ? 'unread' : ''; ?>">
+                        <div class="d-flex">
+                            <div class="notification-icon <?php echo $icon_class; ?>">
+                                <i class="fas 
+                                    <?php echo $icon_class == 'success' ? 'fa-check-circle' : 
+                                          ($icon_class == 'warning' ? 'fa-exclamation-triangle' : 
+                                          ($icon_class == 'danger' ? 'fa-exclamation-circle' : 
+                                          ($icon_class == 'primary' ? 'fa-info-circle' : 'fa-info-circle'))); ?>">
+                                </i>
+                            </div>
+                            <div class="flex-grow-1">
+                                <div class="d-flex justify-content-between align-items-start mb-2">
+                                    <h6 class="mb-0 fw-bold">
+                                        <?php if (!$notification['is_read']): ?>
+                                            <span class="notification-dot"></span>
+                                        <?php endif; ?>
+                                        <?php echo htmlspecialchars($notification['title']); ?>
+                                    </h6>
+                                    <small class="notification-time">
+                                        <?php echo date('M d, Y H:i', strtotime($notification['created_at'])); ?>
+                                    </small>
+                                </div>
+                                <p class="mb-2"><?php echo htmlspecialchars($notification['message']); ?></p>
+                                <?php if (!empty($notification['booking_number'])): ?>
+                                    <span class="notification-booking">
+                                        <i class="fas fa-hashtag me-1"></i> <?php echo htmlspecialchars($notification['booking_number']); ?>
+                                    </span>
+                                <?php endif; ?>
+                                <?php if (!$notification['is_read']): ?>
+                                    <form method="POST" class="mt-3">
+                                        <input type="hidden" name="notification_id" value="<?php echo $notification['id']; ?>">
+                                        <button type="submit" name="mark_notification_read" class="btn btn-sm btn-outline-primary">
+                                            <i class="fas fa-check me-1"></i> Mark as Read
+                                        </button>
+                                    </form>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                    </div>
+                    <?php endforeach; ?>
+                </div>
+                <div class="text-center mt-4">
+                    <a href="notifications.php" class="btn btn-outline-primary">
+                        <i class="fas fa-list me-1"></i> View All Notifications
+                    </a>
+                </div>
+            <?php else: ?>
+                <div class="no-notifications">
+                    <i class="fas fa-bell-slash"></i>
+                    <h5 class="fw-bold mb-2">No notifications yet</h5>
+                    <p class="mb-0 text-muted">When you have notifications, they'll appear here</p>
+                </div>
+            <?php endif; ?>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+    <script>
+    // Auto-dismiss alerts after 5 seconds
+    setTimeout(() => {
+        const alerts = document.querySelectorAll('.alert');
+        alerts.forEach(alert => {
+            const bsAlert = new bootstrap.Alert(alert);
+            bsAlert.close();
+        });
+    }, 5000);
+    
+    // Return date validation
+    document.querySelectorAll('input[name="return_date"]').forEach(input => {
+        input.addEventListener('change', function() {
+            const maxDate = this.getAttribute('max');
+            if (this.value > maxDate) {
+                alert('Return date cannot be later than ' + new Date(maxDate).toLocaleDateString());
+                this.value = maxDate;
+            }
+        });
+    });
+    </script>
+</body>
+</html>
+<?php
+$conn->close();
+ob_end_flush();
+?>
